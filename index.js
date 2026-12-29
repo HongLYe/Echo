@@ -1,9 +1,7 @@
 require("dotenv").config();
 const { Client, GatewayIntentBits, Collection } = require("discord.js");
 const play = require("play-dl");
-const MusicQueue = require("./MusicQueue");
-const playCmd = require("./play");
-const { skip, stop, pause, resume, queueCmd, volume, nowplaying } = require("./other");
+const allCommands = require("./commands");
 
 // ── Environment validation ────────────────────────────────────────────────────
 const token = process.env.DISCORD_TOKEN;
@@ -19,14 +17,11 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildVoiceStates,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
   ],
 });
 
 // ── Commands map ──────────────────────────────────────────────────────────────
 const commands = new Collection();
-const allCommands = [playCmd, skip, stop, pause, resume, queueCmd, volume, nowplaying];
 allCommands.forEach((cmd) => {
   if (cmd && cmd.data && cmd.data.name) {
     commands.set(cmd.data.name, cmd);
@@ -69,7 +64,7 @@ client.on("interactionCreate", async (interaction) => {
   } catch (err) {
     console.error(`❌ Error in /${interaction.commandName}:`, err);
     
-    const errorMsg = `❌ An error occurred: ${err.message || "Unknown error"}`;
+    const errorMsg = "❌ An unexpected error occurred. Please try again.";
     const msgOptions = { content: errorMsg, ephemeral: true };
     
     try {

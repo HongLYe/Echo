@@ -37,7 +37,7 @@ cd discord-music-bot
 
 ### 2. Install dependencies
 ```bash
-npm install
+npm ci
 ```
 
 ### 3. Configure environment variables
@@ -55,9 +55,7 @@ CLIENT_ID=your_application_client_id_here
 2. Create a **New Application**
 3. Go to **Bot** tab → click **Reset Token** → copy it
 4. Go to **OAuth2** → copy the **Client ID**
-5. Enable these **Privileged Gateway Intents** under the Bot tab:
-   - ✅ Server Members Intent
-   - ✅ Message Content Intent
+5. No privileged gateway intents are required.
 
 ### 5. Invite the bot to your server
 Generate an invite URL from: `OAuth2 > URL Generator`  
@@ -80,24 +78,27 @@ npm start
 
 ```
 discord-music-bot/
-├── index.js              # Bot entry point & event handlers
+├── index.js              # Bot entry point and event handlers
 ├── deploy-commands.js    # Registers slash commands with Discord
+├── commands.js           # Shared command registry
+├── MusicQueue.js         # Queue and player per guild
+├── play.js               # /play command
+├── playback-commands.js  # Other playback commands
+├── test/                 # Offline regression tests
 ├── package.json
-├── .env.example
-└── src/
-    ├── MusicQueue.js     # Core queue/player logic per guild
-    └── commands/
-        ├── play.js       # /play command
-        └── other.js      # All other music commands
+├── package-lock.json
+└── .env.example
 ```
 
 ---
+
+Run the offline regression suite with `npm test`. These tests simulate Discord voice and the media provider; they do not verify live playback.
 
 ## 🔧 Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| `opus` errors | Run `npm install @discordjs/opus` or `npm install opusscript` |
+| Native Opus install fails | Check that a compatible prebuilt binary or C/C++ build toolchain is available. Some compiler and platform combinations cannot build the current dependency. |
 | Bot joins but no audio | Make sure FFmpeg is working: `npx ffmpeg-static` |
 | Slash commands not showing | Run `npm run deploy` and wait ~1 hour for global propagation (or use guild-specific commands for instant) |
 | `Could not connect` error | Check the bot has `Connect` and `Speak` permissions in the voice channel |

@@ -41,13 +41,58 @@ test('deployment reports missing configuration before making a request', async (
   const clientId = process.env.CLIENT_ID;
   delete process.env.DISCORD_TOKEN;
   delete process.env.CLIENT_ID;
+  Module._load = function(request, parent, isMain) {
+    if (request === 'dotenv') return { config() {} };
+    return originalLoad.call(this, request, parent, isMain);
+  };
   try {
     await assert.rejects(require('../deploy-commands').deploy(), /DISCORD_TOKEN.*CLIENT_ID/);
   } finally {
+    Module._load = originalLoad;
     if (token !== undefined) process.env.DISCORD_TOKEN = token;
     if (clientId !== undefined) process.env.CLIENT_ID = clientId;
   }
 });
+
+test('deployment sends the shared command registry to the application route', async () => {
+  const deploymentPath = require.resolve('../deploy-commands');
+  const cachedDeployment = require.cache[deploymentPath];
+  const oldToken = process.env.DISCORD_TOKEN;
+  const oldClientId = process.env.CLIENT_ID;
+  const calls = [];
+  class FakeRest {
+    constructor(options) { calls.push(['version', options.version]); }
+    setToken(token) { calls.push(['token', token]); return this; }
+    async put(route, options) { calls.push(['put', route, options]); }
+  }
+  process.env.DISCORD_TOKEN = 'test-token';
+  process.env.CLIENT_ID = 'test-client';
+  delete require.cache[deploymentPath];
+  Module._load = function(request, parent, isMain) {
+    if (request === 'dotenv') return { config() {} };
+    if (request === 'discord.js') {
+      return { REST: FakeRest, Routes: { applicationCommands: (clientId) => `/applications/${clientId}/commands` } };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    await require('../deploy-commands').deploy();
+    assert.deepEqual(calls.slice(0, 2), [['version', '10'], ['token', 'test-token']]);
+    assert.equal(calls[2][0], 'put');
+    assert.equal(calls[2][1], '/applications/test-client/commands');
+    assert.deepEqual(calls[2][2].body.map((command) => command.name).sort(),
+      ['nowplaying', 'pause', 'play', 'queue', 'resume', 'skip', 'stop', 'volume']);
+  } finally {
+    Module._load = originalLoad;
+    if (cachedDeployment) require.cache[deploymentPath] = cachedDeployment;
+    else delete require.cache[deploymentPath];
+    if (oldToken === undefined) delete process.env.DISCORD_TOKEN;
+    else process.env.DISCORD_TOKEN = oldToken;
+    if (oldClientId === undefined) delete process.env.CLIENT_ID;
+    else process.env.CLIENT_ID = oldClientId;
+  }
+});
+
 test('queue retains player listeners after disconnect and advances a later session', async () => {
   const queue = new MusicQueue();
   await queue.join(channel(), null);
@@ -224,5 +269,143 @@ test('a pending song lookup keeps an idle voice connection alive', async () => {
     search = async () => [{ title: 'Song', url: 'https://youtu.be/abc', durationRaw: '1:00' }];
     global.setTimeout = originalSetTimeout;
     global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test('play rejects missing voice membership and missing bot permissions before deferring', async () => {
+  const absent = interaction();
+  absent.member.voice.channel = null;
+  absent.deferReply = () => { throw new Error('must not defer'); };
+  await playCommand.execute(absent, new Map());
+  assert.deepEqual(absent.response, { content: '❌ You must be in a voice channel!', ephemeral: true });
+
+  const denied = interaction();
+  denied.member.voice.channel.permissionsFor = () => ({ has: () => false });
+  denied.deferReply = () => { throw new Error('must not defer'); };
+  await playCommand.execute(denied, new Map());
+  assert.match(denied.response.content, /permission to connect or speak/);
+  assert.equal(denied.response.ephemeral, true);
+});
+
+test('playback commands report missing state privately for their guild', async () => {
+  const commands = require('../playback-commands');
+  const queues = new Map([['another-guild', { playing: true, current: { title: 'Other' }, songs: [] }]]);
+  for (const name of ['skip', 'stop', 'pause', 'resume', 'queueCmd', 'volume', 'nowplaying']) {
+    const request = interaction();
+    await commands[name].execute(request, queues);
+    assert.equal(request.response.ephemeral, true, name);
+    assert.match(request.response.content, /Nothing|empty/, name);
+  }
+  assert.equal(queues.size, 1);
+});
+
+test('playback command responses and state changes preserve their contracts', async () => {
+  const commands = require('../playback-commands');
+  const calls = [];
+  const queue = {
+    playing: true, connection: {}, volume: 80,
+    current: { title: 'Current', duration: '1:00', requestedBy: 'tester' },
+    songs: Array.from({ length: 12 }, (_, i) => ({ title: `Song ${i + 1}`, duration: '2:00' })),
+    skip: () => calls.push('skip'), stop: () => calls.push('stop'),
+    pause: () => true, resume: () => true,
+    setVolume: (value) => { queue.volume = value; },
+  };
+  const queues = new Map([['guild', queue], ['other', { playing: true }]]);
+  for (const [name, expected] of [
+    ['skip', /Skipped/], ['pause', /Paused/], ['resume', /Resumed/],
+    ['queueCmd', /and 2 more/], ['nowplaying', /Current.*requested by \*\*tester\*\*/],
+    ['volume', /Volume set to \*\*0%\*\*/], ['stop', /Stopped and cleared/],
+  ]) {
+    const request = interaction();
+    request.options.getInteger = () => 0;
+    await commands[name].execute(request, queues);
+    assert.equal(request.response.ephemeral, true, name);
+    assert.match(request.response.content, expected, name);
+    if (name === 'queueCmd') {
+      assert.match(request.response.content, /10\. Song 10/);
+      assert.doesNotMatch(request.response.content, /11\. Song 11/);
+    }
+  }
+  assert.equal(queue.volume, 0);
+  assert.deepEqual(calls, ['skip', 'stop']);
+  assert.equal(queues.has('guild'), false);
+  assert.equal(queues.has('other'), true);
+});
+
+test('pause and resume distinguish already paused and not paused', async () => {
+  const { pause, resume } = require('../playback-commands');
+  const queues = new Map([['guild', { playing: true, pause: () => false, resume: () => false }]]);
+  const pauseRequest = interaction();
+  const resumeRequest = interaction();
+  await pause.execute(pauseRequest, queues);
+  await resume.execute(resumeRequest, queues);
+  assert.match(pauseRequest.response.content, /Already paused/);
+  assert.match(resumeRequest.response.content, /Not paused/);
+});
+
+test('concurrent play requests in one guild preserve request order', async () => {
+  let finishFirst;
+  let signalFirst;
+  const firstStarted = new Promise((resolve) => { signalFirst = resolve; });
+  const searches = [];
+  search = (query) => {
+    searches.push(query);
+    if (query === 'first') {
+      signalFirst();
+      return new Promise((resolve) => { finishFirst = resolve; });
+    }
+    return Promise.resolve([{ title: query, url: `https://youtu.be/${query}`, durationRaw: '1:00' }]);
+  };
+  const queues = new Map();
+  const first = interaction();
+  const second = interaction();
+  first.options.getString = () => 'first';
+  second.options.getString = () => 'second';
+  try {
+    const firstPending = playCommand.execute(first, queues);
+    await firstStarted;
+    const secondPending = playCommand.execute(second, queues);
+    await new Promise(setImmediate);
+    assert.deepEqual(searches, ['first']);
+    finishFirst([{ title: 'first', url: 'https://youtu.be/first', durationRaw: '1:00' }]);
+    await Promise.all([firstPending, secondPending]);
+    assert.deepEqual(searches, ['first', 'second']);
+    assert.equal(queues.get('guild').current.title, 'first');
+    assert.equal(queues.get('guild').songs[0].title, 'second');
+    assert.match(first.response, /Starting/);
+    assert.match(second.response, /Added to queue/);
+  } finally {
+    queues.get('guild')?.stop();
+    search = async () => [{ title: 'Song', url: 'https://youtu.be/abc', durationRaw: '1:00' }];
+  }
+});
+
+test('stopping during stream preparation destroys a late stream', async () => {
+  let resolveStream;
+  let destroyed = false;
+  stream = () => new Promise((resolve) => { resolveStream = resolve; });
+  try {
+    const queue = new MusicQueue();
+    await queue.addSong('song');
+    const pending = queue.start();
+    queue.stop();
+    resolveStream({ stream: { destroy() { destroyed = true; } }, type: 'raw' });
+    assert.equal(await pending, false);
+    assert.equal(destroyed, true);
+    assert.equal(queue.player.state.status, 'idle');
+  } finally {
+    stream = async () => ({ stream: {}, type: 'raw' });
+  }
+});
+
+test('song lookup validates input and maps rate limiting without queuing a song', async () => {
+  const queue = new MusicQueue();
+  await assert.rejects(queue.addSong('  '), /valid song name/);
+  search = async () => { throw new Error('rate limit'); };
+  try {
+    await assert.rejects(queue.addSong('song'), /Rate limit reached/);
+    assert.equal(queue.songs.length, 0);
+  } finally {
+    search = async () => [{ title: 'Song', url: 'https://youtu.be/abc', durationRaw: '1:00' }];
   }
 });

@@ -18,6 +18,8 @@ class MusicQueue {
     this.current = null;
     this.textChannel = null;
     this._idleTimeout = null;
+    this._generation = 0;
+    this._idleHeld = false;
 
     // Bind event handlers to prevent memory leaks on re-creation
     this._onIdle = this._onIdle.bind(this);
@@ -38,6 +40,8 @@ class MusicQueue {
           console.error("Failed to send queue finished message:", err);
         });
       }
+      // A request may still be resolving a song.
+      if (this._idleHeld) return;
       // Clear any existing timeout before setting a new one
       if (this._idleTimeout) clearTimeout(this._idleTimeout);
       this._idleTimeout = setTimeout(() => this._destroyConnection(), 5000);
@@ -50,12 +54,12 @@ class MusicQueue {
     
     // Notify users about the error
     if (this.textChannel) {
-      this.textChannel.send(`❌ Error playing audio: ${error.message || "Unknown error"}`).catch((err) => {
+      this.textChannel.send("❌ An audio error occurred. Skipping...").catch((err) => {
         console.error("Failed to send error message:", err);
       });
     }
     
-    if (this.songs.length > 0) this._playNext();
+    // The player transitions to Idle after an error; its idle handler advances.
   }
 
   async join(voiceChannel, textChannel) {
@@ -141,11 +145,16 @@ class MusicQueue {
 
     this.current = this.songs.shift();
     this.playing = true;
+    const generation = this._generation;
 
     try {
       // Validate stream before creating resource
       const stream = await play.stream(this.current.url);
       
+      if (generation !== this._generation) {
+        stream?.stream?.destroy?.();
+        return false;
+      }
       if (!stream || !stream.stream) {
         throw new Error("Failed to create audio stream");
       }
@@ -166,6 +175,7 @@ class MusicQueue {
         });
       }
     } catch (err) {
+      if (generation !== this._generation) return false;
       console.error("Stream error:", err);
       if (this.textChannel) {
         let errorMsg = `❌ Error playing **${this.current?.title}**. Skipping...`;
@@ -181,14 +191,38 @@ class MusicQueue {
           console.error("Failed to send error message:", sendErr);
         });
       }
-      if (this.songs.length > 0) this._playNext();
+      this.current = null;
+      this.playing = false;
+      if (this.songs.length > 0) return this._playNext();
+      this._onIdle();
+      return false;
+    }
+    return true;
+  }
+
+  holdIdleDisconnect() {
+    this._idleHeld = true;
+    this.cancelIdleDisconnect();
+  }
+
+  releaseIdleDisconnect() {
+    this._idleHeld = false;
+    if (this.connection && !this.playing && this.songs.length === 0) this._onIdle();
+  }
+
+  cancelIdleDisconnect() {
+    if (this._idleTimeout) {
+      clearTimeout(this._idleTimeout);
+      this._idleTimeout = null;
     }
   }
 
   async start() {
     if (!this.playing && this.songs.length > 0) {
-      await this._playNext();
+      this.cancelIdleDisconnect();
+      return this._playNext();
     }
+    return true;
   }
 
   skip() {
@@ -219,19 +253,18 @@ class MusicQueue {
   }
 
   stop() {
+    this._generation++;
     this.songs = [];
     this.player.stop();
     this.playing = false;
+    this.current = null;
+    this._currentResource = null;
     // Clear idle timeout if exists
-    if (this._idleTimeout) clearTimeout(this._idleTimeout);
+    this.cancelIdleDisconnect();
     this._destroyConnection();
   }
 
   _destroyConnection() {
-    // Remove event listeners to prevent memory leaks
-    this.player.off(AudioPlayerStatus.Idle, this._onIdle);
-    this.player.off("error", this._onError);
-    
     if (
       this.connection &&
       this.connection.state.status !== VoiceConnectionStatus.Destroyed

@@ -1,6 +1,8 @@
 const { SlashCommandBuilder, PermissionFlagsBits } = require("discord.js");
 const MusicQueue = require("./MusicQueue");
 
+const pendingRequests = new Map();
+
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("play")
@@ -33,6 +35,24 @@ module.exports = {
 
     await interaction.deferReply({ ephemeral: false });
 
+    const guildId = interaction.guildId;
+    const previous = pendingRequests.get(guildId) || Promise.resolve();
+    const current = previous.catch(() => {}).then(() => executePlay(interaction, queues, voiceChannel));
+    pendingRequests.set(guildId, current);
+    try {
+      return await current;
+    } finally {
+      if (pendingRequests.get(guildId) === current) pendingRequests.delete(guildId);
+    }
+  },
+};
+
+async function executePlay(interaction, queues, voiceChannel) {
+    const existingQueue = queues.get(interaction.guildId);
+    if (existingQueue?.connection && existingQueue.connection.joinConfig.channelId !== voiceChannel.id) {
+      return interaction.editReply("❌ Join my voice channel before adding songs.");
+    }
+
     const query = interaction.options.getString("query");
     const guildId = interaction.guildId;
 
@@ -43,16 +63,22 @@ module.exports = {
     const queue = queues.get(guildId);
 
     try {
+      queue.holdIdleDisconnect();
       // Join voice if not already connected
       if (!queue.connection) {
         await queue.join(voiceChannel, interaction.channel);
       }
 
       const song = await queue.addSong(query);
+      if (queues.get(guildId) !== queue) {
+        queue.stop();
+        throw new Error("Playback was stopped.");
+      }
       song.requestedBy = interaction.user.username;
 
       const wasPlaying = queue.playing;
-      await queue.start();
+      const started = await queue.start();
+      if (!started) throw new Error("Unable to start playback.");
 
       if (wasPlaying) {
         await interaction.editReply(
@@ -65,6 +91,10 @@ module.exports = {
       }
     } catch (err) {
       console.error("Play command error:", err);
+      if (!queue.playing && queue.songs.length === 0) {
+        queue.stop();
+        if (queues.get(guildId) === queue) queues.delete(guildId);
+      }
       
       // Sanitize error message for users
       let userFriendlyError = "An unexpected error occurred. Please try again.";
@@ -83,6 +113,7 @@ module.exports = {
       }
       
       await interaction.editReply(`❌ Error: ${userFriendlyError}`);
+    } finally {
+      queue.releaseIdleDisconnect();
     }
-  },
-};
+ }

@@ -73,3 +73,9 @@ htmlcov/
 *.tar.zst
 
 ```
+
+# plan
+plan/
+# Track reproducible installs and the safe configuration template
+!package-lock.json
+!.env.example
